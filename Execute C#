@@ -1,0 +1,1133 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Globalization;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Net;
+using System.Net.Sockets;
+
+public class CPHInline
+{
+    private const int DefaultWidth = 500;
+    private const int DefaultHeight = 350;
+    private const int DefaultPositionX = 1100;      
+    private const int DefaultPositionY = 1000;
+    private static readonly string OverlayConfigsRoot = Path.Combine( Path.GetTempPath(), "TempFrameOverlay" );
+
+    private static readonly object ServerGate = new object();
+    private static HttpListener OverlayServer;
+    private static CancellationTokenSource OverlayServerCts;
+    private static int OverlayServerPort;
+
+    public bool Execute()
+    {
+        string srcName = Guid.NewGuid().ToString( "N" );
+        string sceneName;
+        if( !CPH.TryGetArg( "TempFrameScene", out sceneName ) || string.IsNullOrWhiteSpace(sceneName) )
+        {
+            sceneName = CPH.ObsGetCurrentScene();
+        }
+        if ( string.IsNullOrEmpty( sceneName ) ) return false;
+
+        CPH.TryGetArg("TempFrameVideo", out string videoInput);
+        if (string.IsNullOrWhiteSpace(videoInput))
+            return false;
+
+        string videoUrl = NormalizeVideoUrl(videoInput, out string videoPath);
+        string mime = "video/mp4";
+        CPH.TryGetArg("TempFrameJSON", out string tempFrameJson);
+
+        var trackConfigs = ParseTempFrameJson(tempFrameJson, ref videoUrl, ref videoPath, ref mime,
+            out var avatarsByTrack,
+            out var labelsByTrack,
+            out var trackOrder);
+
+        // TempFrameVideo is the cache key; TempFrameJSON (if provided) updates the cached config.
+        string cfgPath = EnsureCachedConfigExists(videoInput, videoUrl, videoPath, mime, trackConfigs);
+        if (string.IsNullOrWhiteSpace(cfgPath))
+            return false;
+        // Use relative paths inside the browser source for everything under OverlayConfigsRoot.
+        // Passing a file:/// URL here triggers extra CORS/sandbox behavior in OBS/CEF.
+        string configUrl = Path.GetFileName(cfgPath);
+
+        var trackNames = GetTrackNames(trackConfigs, cfgPath, trackOrder);
+        ApplyAvatarArgs(trackNames, avatarsByTrack, labelsByTrack);
+
+        // Use a local HTTP origin to avoid CEF file:// canvas security restrictions (tainted canvas).
+        string indexUrl = EnsureOverlayServerRunningAndGetIndexUrl();
+        if (string.IsNullOrWhiteSpace(indexUrl))
+            return false;
+        var usersForTracks = BuildUsersForTrackNames(trackNames, avatarsByTrack, labelsByTrack);
+        string browserUrl = BuildBrowserUrl(indexUrl, configUrl, usersForTracks);
+
+        if (TryGetDebugFlag())
+        {
+            browserUrl = AppendQueryParam(browserUrl, "dbg", "1");
+        }
+
+        if (TryGetChromaKey(out int chromaKey))
+        {
+            int similarity = GetIntArg("TempFrameChromaSimilarity", 400);
+            int smoothness = GetIntArg("TempFrameChromaSmoothness", 80);
+            string ckHex = "0x" + (chromaKey & 0x00FFFFFF).ToString("X6", CultureInfo.InvariantCulture);
+            browserUrl = AppendQueryParam(browserUrl, "ck", ckHex);
+            browserUrl = AppendQueryParam(browserUrl, "cks", similarity.ToString(CultureInfo.InvariantCulture));
+            browserUrl = AppendQueryParam(browserUrl, "cksm", smoothness.ToString(CultureInfo.InvariantCulture));
+        }
+
+        int width = GetIntArg("TempFrameWidth", DefaultWidth);
+        int height = GetIntArg("TempFrameHeight", DefaultHeight);
+        int posX = GetIntArg("TempFramePositionX", DefaultPositionX);
+        int posY = GetIntArg("TempFramePositionY", DefaultPositionY);
+
+        int BrowserSourceID = CreateNewSource( sceneName, srcName, browserUrl, width, height );
+        PositionNewSource( sceneName, BrowserSourceID, posX, posY );
+        ScheduleCleanup(srcName, ResolveCleanupSeconds(tempFrameJson, cfgPath));
+
+        return true;
+    }
+
+    public void Init()
+    {
+        Directory.CreateDirectory(OverlayConfigsRoot);
+        File.WriteAllText(Path.Combine(OverlayConfigsRoot, "index.html"), GetOverlayIndexHtml());
+
+        string overlayJs = GetOverlayJs();
+
+        // Fix: debug flag typo in the embedded JS (historic).
+        overlayJs = overlayJs.Replace("dgOn&&dg", "dbgOn&&dg");
+
+        // Fix: when the Browser Source is resized, the video is rendered using object-fit: contain,
+        // so sprite/label coordinates must account for letterboxing (uniform scale + offsets).
+        overlayJs = overlayJs.Replace(
+            "function sr(){return(ck&&c?c:v).getBoundingClientRect()}function r(){if(!init)return void requestAnimationFrame(r);kv();const t=v.currentTime||0,rect=sr(),vw=v.videoWidth||rect.width,vh=v.videoHeight||rect.height,sx=rect.width/vw,sy=rect.height/vh;",
+            "function vd(){const e=ck&&c?c:v,rc=e.getBoundingClientRect(),w=e.clientWidth||rc.width||0,h=e.clientHeight||rc.height||0,vw=v.videoWidth||w||1,vh=v.videoHeight||h||1,s=Math.min(w/vw,h/vh),dw=vw*s,dh=vh*s,ox=(w-dw)/2,oy=(h-dh)/2;return{vw:vw,vh:vh,s:s,ox:ox,oy:oy}}function r(){if(!init)return void requestAnimationFrame(r);kv();const t=v.currentTime||0,m=vd(),vw=m.vw,vh=m.vh,sx=m.s,sy=m.s,ox=m.ox,oy=m.oy;"
+        );
+        overlayJs = overlayJs.Replace(
+            "cx=pxx*sx-pw*sx/2,cy=pyy*sy-ph*sy/2;",
+            "cx=ox+pxx*sx-pw*sx/2,cy=oy+pyy*sy-ph*sy/2;"
+        );
+        overlayJs = overlayJs.Replace(
+            "lbl&&(lbl.style.left=pxx*sx+'px'",
+            "lbl&&(lbl.style.left=ox+pxx*sx+'px'"
+        );
+
+        // Fix: reduce green fringe on keyed edges by premultiplying RGB by alpha.
+        // (Prevents semi-transparent green pixels from showing as a halo when composited.)
+        overlayJs = overlayJs.Replace(
+            "if(dist<=thr)d[i+3]=0;else if(dist<edge){let a=(dist-thr)/fe;a=a<0?0:a>1?1:a,a=a*a*(3-2*a),d[i+3]=a<=0?0:a>=1?255:Math.round(255*a)}",
+            "if(dist<=thr){d[i+3]=0;d[i]=0;d[i+1]=0;d[i+2]=0}else if(dist<edge){let a=(dist-thr)/fe;a=a<0?0:a>1?1:a,a=a*a*(3-2*a);const A=a<=0?0:a>=1?255:Math.round(255*a);d[i+3]=A;const m=A/255;d[i]=Math.round(d[i]*m);d[i+1]=Math.round(d[i+1]*m);d[i+2]=Math.round(d[i+2]*m)}"
+        );
+
+        File.WriteAllText(Path.Combine(OverlayConfigsRoot, "overlay.js"), overlayJs);
+        // Start (or restart) the localhost server so OBS can load via http://
+        // and the in-browser chroma canvas can read pixels.
+        EnsureOverlayServerRunningAndGetIndexUrl();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            StopOverlayServer();
+            TryDeleteDirectoryWithRetries(OverlayConfigsRoot, 6, 200);
+        }
+        catch { }
+    }
+
+    private static string EnsureOverlayServerRunningAndGetIndexUrl()
+    {
+        try
+        {
+            Directory.CreateDirectory(OverlayConfigsRoot);
+        }
+        catch { }
+
+        lock (ServerGate)
+        {
+            if (OverlayServer != null && OverlayServer.IsListening && OverlayServerPort > 0)
+                return $"http://127.0.0.1:{OverlayServerPort}/index.html";
+
+            StopOverlayServer_NoLock();
+
+            // Prefer a stable port; fall back to a free port if it's taken.
+            int[] preferredPorts = new[] { 27855, 27856, 27857, 27858, 27859 };
+            foreach (int p in preferredPorts)
+            {
+                if (TryStartOverlayServerOnPort_NoLock(p))
+                    return $"http://127.0.0.1:{OverlayServerPort}/index.html";
+            }
+
+            // Last resort: pick any available port.
+            try
+            {
+                int any = GetFreeTcpPort();
+                if (any > 0 && TryStartOverlayServerOnPort_NoLock(any))
+                    return $"http://127.0.0.1:{OverlayServerPort}/index.html";
+            }
+            catch { }
+
+            return null;
+        }
+    }
+
+    private static int GetFreeTcpPort()
+    {
+        // Bind to an ephemeral port, read it, then release.
+        TcpListener l = null;
+        try
+        {
+            l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            return ((IPEndPoint)l.LocalEndpoint).Port;
+        }
+        finally
+        {
+            try { l?.Stop(); } catch { }
+        }
+    }
+
+    private static bool TryStartOverlayServerOnPort_NoLock(int port)
+    {
+        try
+        {
+            var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            listener.Start();
+
+            var cts = new CancellationTokenSource();
+            OverlayServer = listener;
+            OverlayServerCts = cts;
+            OverlayServerPort = port;
+
+            Task.Run(() => OverlayServerLoop(listener, cts.Token));
+            return true;
+        }
+        catch
+        {
+            try { OverlayServer?.Close(); } catch { }
+            OverlayServer = null;
+            try { OverlayServerCts?.Cancel(); } catch { }
+            OverlayServerCts = null;
+            OverlayServerPort = 0;
+            return false;
+        }
+    }
+
+    private static async Task OverlayServerLoop(HttpListener listener, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            HttpListenerContext ctx = null;
+            try
+            {
+                ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                _ = Task.Run(() => HandleOverlayRequest(ctx), token);
+            }
+            catch
+            {
+                // Listener stopped or aborted.
+                try { ctx?.Response?.OutputStream?.Close(); } catch { }
+                if (!listener.IsListening) break;
+                if (token.IsCancellationRequested) break;
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void HandleOverlayRequest(HttpListenerContext ctx)
+    {
+        try
+        {
+            // Special endpoint: stream a local file (used for the video) without copying.
+            // Example: /__video?path=C%3A%5Cclips%5Cmy.mp4
+            string absPath = ctx?.Request?.Url?.AbsolutePath ?? "/";
+            if (string.Equals(absPath, "/__video", StringComparison.OrdinalIgnoreCase))
+            {
+                string qp = ctx.Request.Url.Query ?? "";
+                var q = new System.Collections.Specialized.NameValueCollection();
+                try
+                {
+                    // Minimal query parsing (avoid extra deps).
+                    if (qp.StartsWith("?")) qp = qp.Substring(1);
+                    foreach (var part in qp.Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int eq = part.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = Uri.UnescapeDataString(part.Substring(0, eq));
+                        string v = Uri.UnescapeDataString(part.Substring(eq + 1));
+                        q[k] = v;
+                    }
+                }
+                catch { }
+
+                string file = q["path"];
+                if (string.IsNullOrWhiteSpace(file))
+                {
+                    ctx.Response.StatusCode = 400;
+                    ctx.Response.Close();
+                    return;
+                }
+
+                // Security: only allow rooted local drive paths (no UNC).
+                try
+                {
+                    file = file.Trim();
+                    if (!Path.IsPathRooted(file) || file.StartsWith("\\\\"))
+                    {
+                        ctx.Response.StatusCode = 403;
+                        ctx.Response.Close();
+                        return;
+                    }
+                }
+                catch
+                {
+                    ctx.Response.StatusCode = 403;
+                    ctx.Response.Close();
+                    return;
+                }
+
+                if (!File.Exists(file))
+                {
+                    ctx.Response.StatusCode = 404;
+                    ctx.Response.Close();
+                    return;
+                }
+
+                string videoExt = Path.GetExtension(file)?.ToLowerInvariant() ?? "";
+                string videoContentType = videoExt switch
+                {
+                    ".mp4" => "video/mp4",
+                    ".webm" => "video/webm",
+                    ".mov" => "video/quicktime",
+                    _ => "application/octet-stream"
+                };
+                ctx.Response.ContentType = videoContentType;
+                ctx.Response.AddHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+                ctx.Response.AddHeader("Pragma", "no-cache");
+                ctx.Response.AddHeader("Accept-Ranges", "bytes");
+
+                // Support Range requests (common for MP4 playback).
+                long fileLen;
+                try { fileLen = new FileInfo(file).Length; }
+                catch { fileLen = -1; }
+
+                string range = null;
+                try { range = ctx.Request.Headers["Range"]; }
+                catch { }
+
+                if (!string.IsNullOrWhiteSpace(range) && range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase) && fileLen > 0)
+                {
+                    long start = 0;
+                    long end = fileLen - 1;
+                    try
+                    {
+                        string spec = range.Substring(6).Trim();
+                        int dash = spec.IndexOf('-');
+                        if (dash >= 0)
+                        {
+                            string a = spec.Substring(0, dash).Trim();
+                            string b = spec.Substring(dash + 1).Trim();
+                            if (!string.IsNullOrWhiteSpace(a)) start = long.Parse(a, CultureInfo.InvariantCulture);
+                            if (!string.IsNullOrWhiteSpace(b)) end = long.Parse(b, CultureInfo.InvariantCulture);
+                            else end = fileLen - 1;
+                        }
+                    }
+                    catch
+                    {
+                        start = 0;
+                        end = fileLen - 1;
+                    }
+
+                    if (start < 0) start = 0;
+                    if (end >= fileLen) end = fileLen - 1;
+                    if (end < start)
+                    {
+                        ctx.Response.StatusCode = 416;
+                        ctx.Response.AddHeader("Content-Range", $"bytes */{fileLen}");
+                        ctx.Response.Close();
+                        return;
+                    }
+
+                    long len = end - start + 1;
+                    ctx.Response.StatusCode = 206;
+                    ctx.Response.AddHeader("Content-Range", $"bytes {start}-{end}/{fileLen}");
+                    ctx.Response.ContentLength64 = len;
+
+                    using (var fs = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        fs.Seek(start, SeekOrigin.Begin);
+                        CopyStreamRange(fs, ctx.Response.OutputStream, len);
+                    }
+                    ctx.Response.OutputStream.Close();
+                }
+                else
+                {
+                    using (var fs = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        ctx.Response.ContentLength64 = fs.Length;
+                        fs.CopyTo(ctx.Response.OutputStream);
+                    }
+                    ctx.Response.OutputStream.Close();
+                }
+                return;
+            }
+
+            // Map URL path to a file under OverlayConfigsRoot.
+            string rawPath = ctx?.Request?.Url?.AbsolutePath ?? "/";
+            if (string.IsNullOrWhiteSpace(rawPath) || rawPath == "/") rawPath = "/index.html";
+            string rel = Uri.UnescapeDataString(rawPath).TrimStart('/');
+
+            // Prevent path traversal.
+            rel = rel.Replace('\\', '/');
+            while (rel.StartsWith("../", StringComparison.Ordinal)) rel = rel.Substring(3);
+            rel = rel.Replace("../", "");
+
+            string full = Path.GetFullPath(Path.Combine(OverlayConfigsRoot, rel));
+            string root = Path.GetFullPath(OverlayConfigsRoot);
+            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = 403;
+                ctx.Response.Close();
+                return;
+            }
+
+            if (!File.Exists(full))
+            {
+                ctx.Response.StatusCode = 404;
+                ctx.Response.Close();
+                return;
+            }
+
+            string ext = Path.GetExtension(full)?.ToLowerInvariant() ?? "";
+            string contentType = ext switch
+            {
+                ".html" => "text/html; charset=utf-8",
+                ".js" => "application/javascript; charset=utf-8",
+                ".json" => "application/json; charset=utf-8",
+                ".css" => "text/css; charset=utf-8",
+                ".png" => "image/png",
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".gif" => "image/gif",
+                ".svg" => "image/svg+xml",
+                ".webp" => "image/webp",
+                ".mp4" => "video/mp4",
+                ".webm" => "video/webm",
+                _ => "application/octet-stream"
+            };
+
+            ctx.Response.ContentType = contentType;
+            ctx.Response.AddHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+            ctx.Response.AddHeader("Pragma", "no-cache");
+
+            // Stream file.
+            using (var fs = File.OpenRead(full))
+            {
+                ctx.Response.ContentLength64 = fs.Length;
+                fs.CopyTo(ctx.Response.OutputStream);
+            }
+            ctx.Response.OutputStream.Close();
+        }
+        catch
+        {
+            try { ctx?.Response?.Abort(); } catch { }
+        }
+    }
+
+    private static void StopOverlayServer()
+    {
+        lock (ServerGate)
+        {
+            StopOverlayServer_NoLock();
+        }
+    }
+
+    private static void StopOverlayServer_NoLock()
+    {
+        try { OverlayServerCts?.Cancel(); } catch { }
+        try { OverlayServer?.Stop(); } catch { }
+        try { OverlayServer?.Close(); } catch { }
+        OverlayServer = null;
+        OverlayServerCts = null;
+        OverlayServerPort = 0;
+    }
+
+    private static void CopyStreamRange(Stream input, Stream output, long bytesToCopy)
+    {
+        byte[] buffer = new byte[64 * 1024];
+        long remaining = bytesToCopy;
+        while (remaining > 0)
+        {
+            int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+            if (read <= 0) break;
+            output.Write(buffer, 0, read);
+            remaining -= read;
+        }
+    }
+
+    private int CreateNewSource(string SceneName, string SourceName, string sourceUrl, int width, int height)
+    {
+        string createSourceInputJSON = $@"{{
+            ""sceneName"": ""{SceneName}"",
+            ""inputName"": ""{SourceName}"",
+            ""inputKind"": ""browser_source"",
+            ""inputSettings"": {{
+                ""url"": ""{sourceUrl}"",
+                ""width"": {Math.Max(1, width)},
+                ""height"": {Math.Max(1, height)},
+                ""reroute_audio"": true
+            }},
+            ""sceneItemEnabled"": true
+        }}";
+        string newSourceResponse = CPH.ObsSendRaw("CreateInput", createSourceInputJSON);
+        var newSourceParsed = JObject.Parse(newSourceResponse);
+        return newSourceParsed["sceneItemId"].ToObject<int>();
+    }
+
+    private void PositionNewSource(string SceneName, int SourceID, int positionX, int positionY)
+    {
+        string moveJson = $@"{{
+            ""sceneName"": ""{SceneName}"",
+            ""sceneItemId"": {SourceID},
+            ""sceneItemTransform"": {{
+                ""positionX"": {positionX},
+                ""positionY"": {positionY}
+            }}
+        }}";
+        CPH.ObsSendRaw("SetSceneItemTransform", moveJson);
+    }
+
+    private bool TryGetChromaKey(out int chromaKey)
+    {
+        chromaKey = 0;
+        try
+        {
+            if (CPH.TryGetArg("TempFrameChromaKey", out int v))
+            {
+                chromaKey = v;
+                return true;
+            }
+        }
+        catch { }
+        try
+        {
+            if (CPH.TryGetArg("TempFrameChromaKey", out double dv))
+            {
+                chromaKey = (int)Math.Round(dv);
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (CPH.TryGetArg("TempFrameChromaKey", out string s) && !string.IsNullOrWhiteSpace(s))
+            {
+                s = s.Trim();
+                if (s.StartsWith("#")) s = s.Substring(1);
+                if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+
+                if (int.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int hex))
+                {
+                    chromaKey = hex;
+                    return true;
+                }
+
+                if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int dec))
+                {
+                    chromaKey = dec;
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    private int GetIntArg(string name, int fallback)
+    {
+        try
+        {
+            if (CPH.TryGetArg(name, out int v)) return v;
+            if (CPH.TryGetArg(name, out double dv)) return (int)Math.Round(dv);
+            if (CPH.TryGetArg(name, out string s) && int.TryParse(s, out int sv)) return sv;
+            if (CPH.TryGetArg(name, out string sd) && double.TryParse(sd, out double dv2)) return (int)Math.Round(dv2);
+        }
+        catch { }
+        return fallback;
+    }
+
+    private bool TryGetDebugFlag()
+    {
+        try
+        {
+            if (CPH.TryGetArg("TempFrameDebug", out bool b)) return b;
+        }
+        catch { }
+
+        try
+        {
+            if (CPH.TryGetArg("TempFrameDebug", out int i)) return i != 0;
+        }
+        catch { }
+
+        try
+        {
+            if (CPH.TryGetArg("TempFrameDebug", out double d)) return Math.Abs(d) > 0.000001;
+        }
+        catch { }
+
+        try
+        {
+            if (CPH.TryGetArg("TempFrameDebug", out string s) && !string.IsNullOrWhiteSpace(s))
+            {
+                s = s.Trim();
+                if (string.Equals(s, "1", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(s, "yes", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(s, "on", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    private void RemoveNewSource(string SourceName)
+    {
+        string removeInputJson = $@"{{ ""inputName"": ""{SourceName}"" }}";
+        CPH.ObsSendRaw("RemoveInput", removeInputJson);
+    }
+
+    private static string GetOverlayIndexHtml()
+    {
+        return """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Overlay</title><meta name="viewport" content="width=device-width,initial-scale=1"/><style>html,body{width:100%;height:100%;margin:0;padding:0;overflow:hidden}body{font-family:system-ui,Arial,sans-serif;background:transparent;color:#eee}#stage{position:relative;width:100%;height:100%;line-height:0}#behind,#overlay{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none}#behind{z-index:1}#video,#videoCanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:5;display:block;background:transparent}#video{object-fit:contain}#videoCanvas{display:none}#overlay{z-index:10}.sprite{position:absolute;display:block;pointer-events:none;will-change:transform,width,height,opacity;transition:transform .06s linear,width .06s linear,height .06s linear,opacity .12s ease;opacity:0;border-radius:50%;object-fit:cover}#labels{position:absolute;left:0;right:0;bottom:6px;height:2em;z-index:20;pointer-events:none}.label{position:absolute;top:0;transform:translateX(-50%);color:#fff;font:13px/1.35 monospace;font-weight:700;white-space:nowrap;background:#000;border:1px solid rgba(255,255,255,.85);border-radius:6px;padding:4px 8px;pointer-events:none;box-shadow:0 2px 6px rgba(0,0,0,.8),0 0 0 1px rgba(0,0,0,.3) inset;text-shadow:none}</style></head><body><div id="stage"><div id="behind"></div><video id="video" playsinline muted><source id="videoSource" type="video/mp4" src=""/></video><canvas id="videoCanvas"></canvas><div id="overlay"></div><div id="labels"></div></div><script src="./overlay.js"></script></body></html>""";
+    }
+
+    private static string GetOverlayJs()
+    {
+        return """(()=>{const v=document.getElementById('video'),vs=document.getElementById('videoSource'),c=document.getElementById('videoCanvas'),x=(c&&c.getContext)?(c.getContext('2d',{willReadFrequently:!0})||c.getContext('2d')):null,b=document.getElementById('behind'),o=document.getElementById('overlay'),ls=document.getElementById('labels'),sp=new Map,tr=new Map,st=new Map,nl=new Map;let init=!1,run=!1,ck=null,bu=null,dbg=null,dbgOn=!1,dbgOnce=!1;function lg(){try{console.log.apply(console,arguments)}catch(e){}}function dgInit(){if(dbg||!dbgOn)return;dbg=document.createElement('div');dbg.style.cssText='position:absolute;left:6px;top:6px;z-index:99999;font:12px/1.3 monospace;color:#fff;background:rgba(0,0,0,.6);border:1px solid rgba(255,255,255,.35);padding:4px 6px;border-radius:4px;pointer-events:none;white-space:pre;';(document.getElementById('stage')||document.body).appendChild(dbg)}function dg(t){if(!dbgOn)return;dgInit();dbg&&(dbg.textContent=t)}function rs(s){if('string'!=typeof s||!s)return s;const l=s.toLowerCase();if(l.startsWith('data:')||l.startsWith('http://')||l.startsWith('https://')||l.startsWith('file:///')||l.startsWith('./')||l.startsWith('../')||l.startsWith('/'))return s;const t=s.trim(),svg=t.startsWith('PHN2'),png=t.startsWith('iVBOR'),jpg=t.startsWith('/9j/'),m=svg?'image/svg+xml':png?'image/png':jpg?'image/jpeg':'image/png';return`data:${m};base64,${s}`}function p2u(p){if('string'!=typeof p||!p)return p;let s=p.replace(/\\/g,'/');return/^[a-zA-Z]:\//.test(s)&&(s='/'+s),'file://'+encodeURI(s)}function nlz(v){if(!v)return'infront';const s=String(v).toLowerCase();return'behind'===s||'back'===s||'under'===s?'behind':'infront'}function gc(l){return'behind'===nlz(l)?b:o}function el(n,u){if(!n)return;let d=nl.get(n);return d?u&&d.textContent!==u&&(d.textContent=u):(d=document.createElement('div'),d.className='label',d.textContent=u||n,d.style.opacity='0',ls.appendChild(d),nl.set(n,d)),d}function es(n,s,l){if(!n||!s)return;let e=sp.get(n);const ct=gc(l);return e?e.parentElement!==ct&&ct.appendChild(e):(e=new Image,e.className='sprite',e.alt=n,e.style.opacity='0',ct.appendChild(e),sp.set(n,e)),e.src=rs(s),e}function nf(f){const m={t:Number(f.t)||0};return'boolean'==typeof f.visible?m.visible=f.visible:null==f.visible&&(m.visible=!0),'number'==typeof f.x&&(m.x=f.x),'number'==typeof f.y&&(m.y=f.y),'number'==typeof f.h&&(m.h=f.h),m}function setT(n,fr){if(!Array.isArray(fr))return;tr.set(n,fr.map(nf).sort(((a,b)=>a.t-b.t))),st.delete(n)}function pfi(fr,t,i=0){for(;i+1<fr.length&&fr[i+1].t<=t;)i++;for(;i>0&&fr[i].t>t;)i--;return i}function px(v,s){return v<=1?v*s:v}function rr(i){const w=i.naturalWidth||0,h=i.naturalHeight||0;return w>0&&h>0?w/h:1}function pci(s){if(!s)return null;return s=String(s).trim(),s?(s.startsWith('#')&&(s=s.slice(1)),s.toLowerCase().startsWith('0x')&&(s=s.slice(2)),/^[0-9a-fA-F]+$/.test(s)&&s.length<=8?parseInt(s,16):/^-?\d+$/.test(s)?parseInt(s,10):null):null}function pq(){const q=new URLSearchParams(location.search||''),cfg=q.get('cfg'),av=new Map,lb=new Map;for(const v of q.getAll('avatar')){const i=v.indexOf('=');i>0&&av.set(v.slice(0,i),v.slice(i+1))}for(const v of q.getAll('label')){const i=v.indexOf('=');i>0&&lb.set(v.slice(0,i),v.slice(i+1))}const k=pci(q.get('ck')),s=Number(q.get('cks')||''),sm=Number(q.get('cksm')||'');dbgOn=q.get('dbg')==='1';return{cfg:cfg,avatars:av,labels:lb,ck:k,cks:s,cksm:sm}}function dc(){ck=null,bu&&(URL.revokeObjectURL(bu),bu=null);try{v.removeAttribute('crossorigin'),v.crossOrigin=''}catch(e){}v.style.display='block',v.style.opacity='1',v.style.position='relative',v.style.left='0',c&&(c.style.display='none');dgOn&&dg('chroma: OFF')}function ac(ctx){if(!x||null==ctx.ck||Number.isNaN(ctx.ck))return void dc();const k=ctx.ck>>>0;ck={r:k>>16&255,g:k>>8&255,b:k&255,similarity:Number.isFinite(ctx.cks)?ctx.cks:400,smoothness:Number.isFinite(ctx.cksm)?ctx.cksm:80},v.style.display='block',v.style.opacity='0',v.style.position='absolute',v.style.left='-99999px',c&&(c.style.display='block');lg('TempFrame chroma ON',ck);dgOn&&dg(`chroma: ON\nkey=${ck.r},${ck.g},${ck.b}\nsim=${ck.similarity} sm=${ck.smoothness}`)}async function bl(src){try{const r=await fetch(src,{cache:'no-store'});if(!r.ok)return null;const b=await r.blob();return URL.createObjectURL(b)}catch(e){return null}}function pv(src,m){vs.type=m||'video/mp4',vs.src=src,v.load(),v.play().catch((()=>{}))}function sv(src,m='video/mp4'){if(!src)return;bu&&(URL.revokeObjectURL(bu),bu=null);if(!ck)return pv(src,m);if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(src))return pv(src,m);if(/^file:/i.test(src))return dc(),pv(src,m);try{v.setAttribute('crossorigin','anonymous'),v.crossOrigin='anonymous'}catch(e){}bl(src).then((u=>{u?(bu=u,pv(u,m)):(dc(),pv(src,m))}))}function kv(){if(!ck||!x||!c)return;const vw=v.videoWidth||0,vh=v.videoHeight||0;if(vw<=0||vh<=0||v.readyState<2){if(dbgOn&&!dbgOnce){dbgOnce=!0;dg(`chroma: waiting\nreadyState=${v.readyState}\nvideoWidth=${vw}`);lg('TempFrame chroma waiting',v.readyState,vw,vh)}return}c.width!==vw&&(c.width=vw),c.height!==vh&&(c.height=vh);try{x.drawImage(v,0,0,vw,vh);const img=x.getImageData(0,0,vw,vh),d=img.data,yk=.299*ck.r+.587*ck.g+.114*ck.b,uk=(ck.b-yk)*.565/255,vk=(ck.r-yk)*.713/255,sim=Math.max(0,Math.min(1,(+ck.similarity||0)/1000)),sm=Math.max(0,Math.min(1,(+ck.smoothness||0)/1000)),maxD=.55,thr=Math.pow(sim,.85)*maxD*.85,fe=Math.max(1e-6,Math.pow(sm,.7)*maxD*.75),edge=thr+fe;for(let i=0;i<d.length;i+=4){const r=d[i],g=d[i+1],bb=d[i+2],y=.299*r+.587*g+.114*bb,u=(bb-y)*.565/255,vv=(r-y)*.713/255,du=u-uk,dv=vv-vk,dist=Math.sqrt(du*du+dv*dv);if(dist<=thr)d[i+3]=0;else if(dist<edge){let a=(dist-thr)/fe;a=a<0?0:a>1?1:a,a=a*a*(3-2*a),d[i+3]=a<=0?0:a>=1?255:Math.round(255*a)}}x.putImageData(img,0,0)}catch(e){lg('TempFrame chroma error',e);dc()}}function sr(){return(ck&&c?c:v).getBoundingClientRect()}function r(){if(!init)return void requestAnimationFrame(r);kv();const t=v.currentTime||0,rect=sr(),vw=v.videoWidth||rect.width,vh=v.videoHeight||rect.height,sx=rect.width/vw,sy=rect.height/vh;for(const[name,frames]of tr){if(!frames||0===frames.length)continue;let s=st.get(name);s||(s={idx:0,applied:{visible:!1,x:0,y:0,w:0,h:0}},st.set(name,s)),s.idx=pfi(frames,t,s.idx);const f=frames[s.idx],vis=f.visible??s.applied.visible,pxx=px(f.x??s.applied.x??0,vw),pyy=px(f.y??s.applied.y??0,vh),ph=Math.max(0,px(f.h??s.applied.h??0,vh)),e=sp.get(name);if(e){const ratio=rr(e),pw=Math.max(0,ph*ratio),cx=pxx*sx-pw*sx/2,cy=pyy*sy-ph*sy/2;e.style.width=pw*sx+'px',e.style.height=ph*sy+'px',e.style.transform=`translate(${cx}px, ${cy}px)`,e.style.opacity=vis?'1':'0',s.applied={visible:vis,x:pxx,y:pyy,w:pw,h:ph}}else s.applied={visible:vis,x:pxx,y:pyy,w:0,h:ph};const lbl=nl.get(name);lbl&&(lbl.style.left=pxx*sx+'px',lbl.style.opacity=vis?'1':'0')}requestAnimationFrame(r)}function initCfg(cfg,ctx){if(!cfg||'object'!=typeof cfg)return;ac(ctx);const vv=cfg.video&&'object'==typeof cfg.video?cfg.video:cfg,vu=vv.url||vv.videoUrl||p2u(vv.path||vv.videoPath);vu&&(lg('TempFrame video src',vu),dgOn&&dg(`chroma: ${ck?'ON':'OFF'}\nvideo=${vu}`),sv(vu,vv.mime||cfg.mime||'video/mp4'));const tc=cfg.tracks&&'object'==typeof cfg.tracks?cfg.tracks:null;if(tc)for(const[name,val]of Object.entries(tc)){let layer='infront',frames=null;Array.isArray(val)?frames=val:val&&'object'==typeof val&&(layer=val.layer||val.z||val.position||'infront',frames=Array.isArray(val.frames)?val.frames:Array.isArray(val.keyframes)?val.keyframes:null),frames&&setT(name,frames);const un=ctx.labels.get(name)||name;el(name,un);const src=ctx.avatars.get(name);src&&es(name,src,layer)}init=!0,run||(run=!0,requestAnimationFrame(r))}function lcs(u){return new Promise(((res,rej)=>{const s=document.createElement('script');s.src=u,s.async=!0,s.onload=(()=>res()),s.onerror=(()=>rej(new Error('load failed'))),document.head.appendChild(s)}))}async function lc(u){if(!u)return null;if(/\.json(\?|$)/i.test(u)){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}return await lcs(u),window.__CFG__||null}(async()=>{const ctx=pq();try{if(ctx.cfg){const cfg=await lc(ctx.cfg);return void initCfg(cfg,ctx)}}catch(e){lg('TempFrame cfg load failed',e)}try{initCfg(window.__CFG__||null,ctx)}catch(e){lg('TempFrame init failed',e)}})()})();""";
+    }
+
+    private static string TryResolveLocalVideoPath(string videoInput, string videoUrl, string videoPath)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(videoPath) && File.Exists(videoPath))
+                return videoPath;
+
+            if (!string.IsNullOrWhiteSpace(videoInput) && File.Exists(videoInput))
+                return videoInput;
+
+            string candidate = videoUrl;
+            if (string.IsNullOrWhiteSpace(candidate)) candidate = videoInput;
+            if (!string.IsNullOrWhiteSpace(candidate) && candidate.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+            {
+                var uri = new Uri(candidate);
+                string localPath = uri.LocalPath;
+                if (!string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath))
+                    return localPath;
+            }
+        }
+        catch { }
+        return null;
+    }
+    private static string AppendQueryParam(string url, string key, string value)
+    {
+        if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(key) || value == null) return url;
+        string sep = url.Contains("?") ? "&" : "?";
+        return url + sep + Uri.EscapeDataString(key) + "=" + Uri.EscapeDataString(value);
+    }
+
+    private static string NormalizeVideoUrl(string input, out string videoPath)
+    {
+        videoPath = null;
+        if (string.IsNullOrWhiteSpace(input)) return null;
+        string s = input.Trim();
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            s.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            s.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ||
+            s.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            return s;
+        }
+
+        // treat as local path
+        videoPath = s;
+        try { return new Uri(s).AbsoluteUri; } catch { return s; }
+    }
+
+    private static Dictionary<string, TrackConfig> ParseTempFrameJson(
+        string json,
+        ref string videoUrl,
+        ref string videoPath,
+        ref string mime,
+        out Dictionary<string, string> avatarsByTrack,
+        out Dictionary<string, string> labelsByTrack,
+        out List<string> trackOrder)
+    {
+        avatarsByTrack = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        labelsByTrack = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        trackOrder = new List<string>();
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var jo = JObject.Parse(json);
+
+            // Optional overrides
+            videoUrl = jo.Value<string>("videoUrl") ?? jo.SelectToken("video.url")?.Value<string>() ?? videoUrl;
+            videoPath = jo.Value<string>("videoPath") ?? jo.SelectToken("video.path")?.Value<string>() ?? videoPath;
+            mime = jo.Value<string>("mime") ?? jo.SelectToken("video.mime")?.Value<string>() ?? mime;
+
+            var tracksToken = jo["tracks"];
+            if (tracksToken == null) tracksToken = jo.SelectToken("payload.tracks");
+
+            if (tracksToken == null) return null;
+
+            var result = new Dictionary<string, TrackConfig>(StringComparer.OrdinalIgnoreCase);
+            if (tracksToken.Type == JTokenType.Object)
+            {
+                foreach (var prop in ((JObject)tracksToken).Properties())
+                {
+                    string name = prop.Name;
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    trackOrder.Add(name);
+
+                    if (prop.Value is JArray arr)
+                    {
+                        result[name] = new TrackConfig { layer = "infront", frames = arr.ToObject<List<Frame>>() ?? new List<Frame>() };
+                    }
+                    else if (prop.Value is JObject obj)
+                    {
+                        string layer = obj.Value<string>("layer") ?? obj.Value<string>("z") ?? obj.Value<string>("position") ?? "infront";
+                        var framesTok = obj["frames"] ?? obj["keyframes"];
+                        var frames = (framesTok is JArray fa) ? fa.ToObject<List<Frame>>() : new List<Frame>();
+                        result[name] = new TrackConfig { layer = layer, frames = frames ?? new List<Frame>() };
+                    }
+                }
+            }
+            else if (tracksToken.Type == JTokenType.Array)
+            {
+                foreach (var t in tracksToken.Children<JObject>())
+                {
+                    string name = t.Value<string>("name");
+                    if (string.IsNullOrWhiteSpace(name)) continue;
+                    trackOrder.Add(name);
+                    string layer = t.Value<string>("layer") ?? "infront";
+                    var framesTok = t["frames"] ?? t["keyframes"];
+                    var frames = (framesTok is JArray fa) ? fa.ToObject<List<Frame>>() : new List<Frame>();
+                    result[name] = new TrackConfig { layer = layer, frames = frames ?? new List<Frame>() };
+                }
+            }
+
+            // Optional avatar/label maps (these are NOT cached; we only forward them via URL params)
+            var avatarsTok = jo["avatars"] ?? jo.SelectToken("payload.avatars");
+            ReadStringMap(avatarsTok, avatarsByTrack);
+            var labelsTok = jo["labels"] ?? jo.SelectToken("payload.labels");
+            ReadStringMap(labelsTok, labelsByTrack);
+
+            if (result.Count == 0) trackOrder.Clear();
+            return result.Count > 0 ? result : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void ReadStringMap(JToken token, Dictionary<string, string> into)
+    {
+        if (token == null || into == null) return;
+        if (token.Type == JTokenType.Object)
+        {
+            foreach (var prop in ((JObject)token).Properties())
+            {
+                var val = prop.Value?.Type == JTokenType.String ? prop.Value.Value<string>() : null;
+                if (string.IsNullOrWhiteSpace(prop.Name) || string.IsNullOrWhiteSpace(val)) continue;
+                into[prop.Name] = val;
+            }
+        }
+        else if (token.Type == JTokenType.Array)
+        {
+            foreach (var obj in token.Children<JObject>())
+            {
+                string name = obj.Value<string>("name") ?? obj.Value<string>("track") ?? obj.Value<string>("key");
+                string val = obj.Value<string>("url") ?? obj.Value<string>("value") ?? obj.Value<string>("avatar") ?? obj.Value<string>("label");
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(val)) continue;
+                into[name] = val;
+            }
+        }
+    }
+
+    private string TryFilePathToFileUrl(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            return new Uri(path).AbsoluteUri;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<User> BuildUsersForTrackNames(
+        IEnumerable<string> trackNames,
+        Dictionary<string, string> avatarsByTrack,
+        Dictionary<string, string> labelsByTrack)
+    {
+        var result = new List<User>();
+        if (trackNames == null) return result;
+
+        foreach (var trackName in trackNames)
+        {
+            if (string.IsNullOrWhiteSpace(trackName)) continue;
+
+            avatarsByTrack ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            labelsByTrack ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            avatarsByTrack.TryGetValue(trackName, out string avatar);
+            labelsByTrack.TryGetValue(trackName, out string label);
+            result.Add(new User
+            {
+                name = trackName,
+                username = string.IsNullOrWhiteSpace(label) ? trackName : label,
+                avatar = string.IsNullOrWhiteSpace(avatar) ? null : avatar
+            });
+        }
+
+        return result;
+    }
+
+    private static string BuildBrowserUrl(string indexUrl, string configUrl, List<User> users)
+    {
+        if (string.IsNullOrWhiteSpace(indexUrl)) return indexUrl;
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(configUrl))
+            parts.Add("cfg=" + Uri.EscapeDataString(configUrl));
+
+        if (users != null)
+        {
+            foreach (var u in users)
+            {
+                if (u == null || string.IsNullOrWhiteSpace(u.name)) continue;
+                string label = string.IsNullOrWhiteSpace(u.username) ? u.name : u.username;
+                if (!string.IsNullOrWhiteSpace(u.avatar))
+                    parts.Add("avatar=" + Uri.EscapeDataString(u.name + "=" + u.avatar));
+                parts.Add("label=" + Uri.EscapeDataString(u.name + "=" + label));
+            }
+        }
+
+        if (parts.Count == 0) return indexUrl;
+        string sep = indexUrl.Contains("?") ? "&" : "?";
+        return indexUrl + sep + string.Join("&", parts);
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "overlay";
+        foreach (char c in Path.GetInvalidFileNameChars())
+            name = name.Replace(c, '_');
+        name = name.Trim();
+        return string.IsNullOrWhiteSpace(name) ? "overlay" : name;
+    }
+
+    private static string GetCacheBaseName(string videoInput)
+    {
+        if (string.IsNullOrWhiteSpace(videoInput)) return "overlay";
+        string s = videoInput.Trim();
+        try
+        {
+            if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+            {
+                var uri = new Uri(s);
+                string name = Path.GetFileNameWithoutExtension(uri.LocalPath);
+                return SanitizeFileName(name);
+            }
+        }
+        catch { }
+
+        try
+        {
+            string name = Path.GetFileNameWithoutExtension(s);
+            return SanitizeFileName(name);
+        }
+        catch
+        {
+            return "overlay";
+        }
+    }
+
+    private IEnumerable<string> GetTrackNames(Dictionary<string, TrackConfig> trackConfigs, string cfgPath)
+    {
+        return GetTrackNames(trackConfigs, cfgPath, null);
+    }
+
+    private List<string> GetTrackNames(Dictionary<string, TrackConfig> trackConfigs, string cfgPath, List<string> trackOrder)
+    {
+        if (trackOrder != null && trackOrder.Count > 0)
+            return trackOrder;
+
+        if (trackConfigs != null && trackConfigs.Count > 0)
+            return trackConfigs.Keys.ToList();
+
+        var orderedFromCfg = ReadCachedTrackNamesInOrder(cfgPath);
+        if (orderedFromCfg != null && orderedFromCfg.Count > 0)
+            return orderedFromCfg;
+
+        var cfg = ReadCachedConfig(cfgPath);
+        if (cfg?.tracks != null && cfg.tracks.Count > 0)
+            return cfg.tracks.Keys.ToList();
+
+        return new List<string>();
+    }
+
+    private static List<string> ReadCachedTrackNamesInOrder(string cfgPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(cfgPath) || !File.Exists(cfgPath)) return null;
+            string text = File.ReadAllText(cfgPath);
+            int idx = text.IndexOf("window.__CFG__", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            int eq = text.IndexOf('=', idx);
+            if (eq < 0) return null;
+            int semi = text.LastIndexOf(';');
+            if (semi < 0 || semi <= eq) semi = text.Length;
+            string json = text.Substring(eq + 1, semi - (eq + 1)).Trim();
+            if (string.IsNullOrWhiteSpace(json)) return null;
+
+            var jo = JObject.Parse(json);
+            var tracksTok = jo["tracks"] as JObject;
+            if (tracksTok == null) return null;
+            return tracksTok.Properties().Select(p => p.Name).Where(n => !string.IsNullOrWhiteSpace(n)).ToList();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ApplyAvatarArgs(List<string> trackNames, Dictionary<string, string> avatarsByTrack, Dictionary<string, string> labelsByTrack)
+    {
+        if (trackNames == null || trackNames.Count == 0) return;
+        avatarsByTrack ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        labelsByTrack ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // Map AvatarN/AvatarNameN to the Nth track. Extras are ignored.
+        for (int i = 0; i < trackNames.Count; i++)
+        {
+            string track = trackNames[i];
+            if (string.IsNullOrWhiteSpace(track)) continue;
+
+            if (CPH.TryGetArg($"TempFrameAvatar{i}", out string avatar) && !string.IsNullOrWhiteSpace(avatar))
+                avatarsByTrack[track] = avatar;
+
+            if (CPH.TryGetArg($"TempFrameAvatarName{i}", out string label) && !string.IsNullOrWhiteSpace(label))
+                labelsByTrack[track] = label;
+        }
+    }
+
+    private static OverlayConfig ReadCachedConfig(string cfgPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(cfgPath) || !File.Exists(cfgPath)) return null;
+            string text = File.ReadAllText(cfgPath);
+            int idx = text.IndexOf("window.__CFG__", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            int eq = text.IndexOf('=', idx);
+            if (eq < 0) return null;
+            int semi = text.LastIndexOf(';');
+            if (semi < 0 || semi <= eq) semi = text.Length;
+            string json = text.Substring(eq + 1, semi - (eq + 1)).Trim();
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return JsonConvert.DeserializeObject<OverlayConfig>(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private string EnsureCachedConfigExists(
+        string videoInput,
+        string videoUrl,
+        string videoPath,
+        string mime,
+        Dictionary<string, TrackConfig> trackConfigs)
+    {
+        Directory.CreateDirectory(OverlayConfigsRoot);
+        string baseName = GetCacheBaseName(videoInput);
+        string cfgPath = Path.Combine(OverlayConfigsRoot, baseName + ".overlay.config.js");
+
+        // We no longer copy the video into the overlay folder.
+        // Instead, the localhost server streams the source video via /__video?path=...
+        // so the page + video share the same http://127.0.0.1 origin (required for getImageData()).
+        string localVideoPath = TryResolveLocalVideoPath(videoInput, videoUrl, videoPath);
+        string servedVideoUrl = null;
+        if (!string.IsNullOrWhiteSpace(localVideoPath) && File.Exists(localVideoPath))
+        {
+            servedVideoUrl = "/__video?path=" + Uri.EscapeDataString(localVideoPath);
+        }
+
+        bool shouldOverwrite = trackConfigs != null;
+        if (!File.Exists(cfgPath) && !shouldOverwrite)
+            return null;
+        if (!shouldOverwrite)
+        {
+            return cfgPath;
+        }
+
+        var cfg = new OverlayConfig
+        {
+            video = new VideoConfig
+            {
+                path = videoPath,
+                url = !string.IsNullOrWhiteSpace(servedVideoUrl) ? servedVideoUrl : videoUrl,
+                mime = mime
+            },
+            tracks = new Dictionary<string, TrackConfig>(StringComparer.OrdinalIgnoreCase)
+        };
+
+        if (trackConfigs != null)
+        {
+            foreach (var kvp in trackConfigs)
+                cfg.tracks[kvp.Key] = kvp.Value;
+        }
+
+        string json = JsonConvert.SerializeObject(cfg, Formatting.None);
+        File.WriteAllText(cfgPath, "window.__CFG__ = " + json + ";");
+        return cfgPath;
+    }
+
+    private double? TryGetTempFrameTimeSeconds()
+    {
+        if (CPH.TryGetArg("TempFrameTime", out double secs)) return secs;
+        if (CPH.TryGetArg("TempFrameTime", out string secsStr) && double.TryParse(secsStr, out double secsParsed)) return secsParsed;
+        return null;
+    }
+
+    private double ResolveCleanupSeconds(string tempFrameJson, string cfgPath)
+    {
+        // TempFrameTime is ONLY for OBS cleanup, never cached.
+        double? secs = TryGetTempFrameTimeSeconds();
+        if (secs.HasValue) return Math.Max(1.0, secs.Value);
+
+        // Fallback: derive from tracks (TempFrameJSON if present, else cached config)
+        double maxT = 0;
+        try
+        {
+            string vUrl = null, vPath = null, mime = "video/mp4";
+            var tracks = ParseTempFrameJson(tempFrameJson, ref vUrl, ref vPath, ref mime, out _, out _, out _);
+            if (tracks != null)
+            {
+                foreach (var kvp in tracks)
+                {
+                    var frames = kvp.Value?.frames;
+                    if (frames == null || frames.Count == 0) continue;
+                    double t = frames.Max(f => f?.t ?? 0);
+                    if (t > maxT) maxT = t;
+                }
+            }
+            else
+            {
+                var cfg = ReadCachedConfig(cfgPath);
+                if (cfg?.tracks != null)
+                {
+                    foreach (var kvp in cfg.tracks)
+                    {
+                        var frames = kvp.Value?.frames;
+                        if (frames == null || frames.Count == 0) continue;
+                        double t = frames.Max(f => f?.t ?? 0);
+                        if (t > maxT) maxT = t;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        double fallback = maxT + 3.0;
+        if (fallback < 5.0) fallback = 5.0;
+        return fallback;
+    }
+
+    private void ScheduleCleanup(string sourceName, double seconds)
+    {
+        if (seconds < 1.0) seconds = 1.0;
+        int delayMs = (int)Math.Min(int.MaxValue, Math.Round(seconds * 1000.0));
+
+        Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs);
+                RemoveNewSource(sourceName);
+            }
+            catch { }
+        });
+    }
+
+    private void TryDeleteDirectoryWithRetries(string path, int attempts, int delayMs)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        for (int i = 0; i < attempts; i++)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, true);
+                return;
+            }
+            catch
+            {
+                Thread.Sleep(delayMs);
+            }
+        }
+    }
+}
+
+// Matches the overlay schema (nullable fields for partial updates)
+public class Frame
+{
+    public double t { get; set; }            // seconds
+    public double? x { get; set; }           // center x (<=1 normalized, >1 pixels)
+    public double? y { get; set; }           // center y
+    public double? h { get; set; }           // height
+    public bool? visible { get; set; }       // optional visibility toggle
+}
+
+public class OverlayConfig
+{
+    public VideoConfig video { get; set; }
+    public Dictionary<string, TrackConfig> tracks { get; set; }
+}
+
+public class VideoConfig
+{
+    public string url { get; set; }
+    public string path { get; set; }
+    public string mime { get; set; }
+}
+
+public class TrackConfig
+{
+    // "behind" or "infront"
+    public string layer { get; set; }
+    public List<Frame> frames { get; set; }
+}
+
+public class User
+{
+    public string name { get; set; }
+    public string username { get; set; }
+    public string avatar { get; set; }
+}
