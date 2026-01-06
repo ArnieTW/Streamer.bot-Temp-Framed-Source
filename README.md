@@ -53,6 +53,11 @@ Streamer.bot calls these automatically:
     - the cached per-video config
   - Derived fallback is `maxT + 3` seconds, minimum 5 seconds.
 
+  ### Video playback
+
+  - Video looping is always enabled.
+  - The overlay uses a native `<video loop>` tag (plus JS fallbacks for OBS/CEF quirks).
+
 ### Browser source layout
 
 All of these are optional and have defaults:
